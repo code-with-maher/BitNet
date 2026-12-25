@@ -1,0 +1,112 @@
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index ec88ef2..a26ec0d 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -1490,6 +1490,7 @@ UseGgmlGemm2:;
+ 
+     // I2_S GEMV/GEMM fast path: use optimized SIMD kernels for 2D weight matrices
+     if (src0->type == GGML_TYPE_I2_S && ggml_n_dims(src0) == 2) {
++        const bool src1_cont = ggml_is_contiguous(src1);
+         const void * src1_wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
+         const size_t i2s_row_size = ggml_row_size(vec_dot_type, ne10);
+         const size_t src1_col_stride = src1_cont || src1->type != vec_dot_type ? i2s_row_size : nb11;
+diff --git a/ggml/src/ggml-cpu/quants.c b/ggml/src/ggml-cpu/quants.c
+index 603f51c..b0ae78c 100644
+--- a/ggml/src/ggml-cpu/quants.c
++++ b/ggml/src/ggml-cpu/quants.c
+@@ -1486,17 +1486,90 @@ static void ggml_vec_dot_i2_i8_s_1x1(int n, float * s, size_t bs, const void * v
+         int sumi = hsum_i32_8(accu);
+         s[row] = (float)sumi;
+     }
++#elif defined(__ARM_NEON) && defined(__aarch64__)
++    const uint8_t * x = (const uint8_t *)vx;
++    const int8_t  * y = (const int8_t  *)vy;
++    const int n_blocks = n / 128;
++    const uint8x16_t mask = vdupq_n_u8(0x03);
++
++    for (int row = 0; row < nrc; row++) {
++        const uint8_t * x_row = x + (size_t)row * (bx / 4);
++        int32x4_t accu = vdupq_n_s32(0);
++
++        for (int b = 0; b < n_blocks; b++) {
++            const uint8_t * px = x_row + (size_t)b * 32;
++            const int8_t  * py = y     + (size_t)b * 128;
++
++            const uint8x16_t p0 = vld1q_u8(px);
++            const uint8x16_t p1 = vld1q_u8(px + 16);
++
++            const int8x16_t x0_0 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(p0, 6), mask));
++            const int8x16_t x0_1 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(p0, 4), mask));
++            const int8x16_t x0_2 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(p0, 2), mask));
++            const int8x16_t x0_3 = vreinterpretq_s8_u8(vandq_u8(p0, mask));
++
++            const int8x16_t x1_0 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(p1, 6), mask));
++            const int8x16_t x1_1 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(p1, 4), mask));
++            const int8x16_t x1_2 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(p1, 2), mask));
++            const int8x16_t x1_3 = vreinterpretq_s8_u8(vandq_u8(p1, mask));
++
++            int16x8_t sum16 = vdupq_n_s16(0);
++            const int8x16_t y0_0 = vld1q_s8(py + 0);
++            const int8x16_t y1_0 = vld1q_s8(py + 16);
++            const int8x16_t y0_1 = vld1q_s8(py + 32);
++            const int8x16_t y1_1 = vld1q_s8(py + 48);
++            const int8x16_t y0_2 = vld1q_s8(py + 64);
++            const int8x16_t y1_2 = vld1q_s8(py + 80);
++            const int8x16_t y0_3 = vld1q_s8(py + 96);
++            const int8x16_t y1_3 = vld1q_s8(py + 112);
++
++            sum16 = vmlal_s8(sum16, vget_low_s8(x0_0),  vget_low_s8(y0_0));
++            sum16 = vmlal_s8(sum16, vget_high_s8(x0_0), vget_high_s8(y0_0));
++            sum16 = vmlal_s8(sum16, vget_low_s8(x1_0),  vget_low_s8(y1_0));
++            sum16 = vmlal_s8(sum16, vget_high_s8(x1_0), vget_high_s8(y1_0));
++
++            sum16 = vmlal_s8(sum16, vget_low_s8(x0_1),  vget_low_s8(y0_1));
++            sum16 = vmlal_s8(sum16, vget_high_s8(x0_1), vget_high_s8(y0_1));
++            sum16 = vmlal_s8(sum16, vget_low_s8(x1_1),  vget_low_s8(y1_1));
++            sum16 = vmlal_s8(sum16, vget_high_s8(x1_1), vget_high_s8(y1_1));
++
++            sum16 = vmlal_s8(sum16, vget_low_s8(x0_2),  vget_low_s8(y0_2));
++            sum16 = vmlal_s8(sum16, vget_high_s8(x0_2), vget_high_s8(y0_2));
++            sum16 = vmlal_s8(sum16, vget_low_s8(x1_2),  vget_low_s8(y1_2));
++            sum16 = vmlal_s8(sum16, vget_high_s8(x1_2), vget_high_s8(y1_2));
++
++            sum16 = vmlal_s8(sum16, vget_low_s8(x0_3),  vget_low_s8(y0_3));
++            sum16 = vmlal_s8(sum16, vget_high_s8(x0_3), vget_high_s8(y0_3));
++            sum16 = vmlal_s8(sum16, vget_low_s8(x1_3),  vget_low_s8(y1_3));
++            sum16 = vmlal_s8(sum16, vget_high_s8(x1_3), vget_high_s8(y1_3));
++
++            accu = vpadalq_s16(accu, sum16);
++        }
++
++        int32_t sumi = vaddvq_s32(accu);
++        for (int i = n_blocks * 128; i < n; i++) {
++            const int blk = i / 128;
++            const int rem = i % 128;
++            const int grp = rem / 32;
++            const int gp  = rem % 32;
++            const int w = (x_row[blk * 32 + gp] >> (6 - 2 * grp)) & 0x03;
++            sumi += w * y[i];
++        }
++        s[row] = (float)sumi;
++    }
+ #else
+-    // Scalar fallback
++    // Scalar fallback matching 128-element interleaved {0,1,2} layout (caller subtracts act_sum)
+     const uint8_t * x = (const uint8_t *)vx;
+     const int8_t * y  = (const int8_t *)vy;
+-    static const int map2bit[4] = { -1, 0, 1, 0 };
+     for (int row = 0; row < nrc; row++) {
++        const uint8_t * x_row = x + (size_t)row * (bx / 4);
+         int32_t sum = 0;
+         for (int i = 0; i < n; i++) {
+-            int byte_idx = i / 4;
+-            int bit_pos = 6 - 2 * (i % 4);
+-            int w = map2bit[(x[row * (n/4) + byte_idx] >> bit_pos) & 0x03];
++            const int blk = i / 128;
++            const int rem = i % 128;
++            const int grp = rem / 32;
++            const int gp  = rem % 32;
++            const int w = (x_row[blk * 32 + gp] >> (6 - 2 * grp)) & 0x03;
+             sum += w * y[i];
+         }
+         s[row] = (float)sum;
