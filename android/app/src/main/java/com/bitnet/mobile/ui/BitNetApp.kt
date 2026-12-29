@@ -3,18 +3,14 @@ package com.bitnet.mobile.ui
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.ChatBubble
-import androidx.compose.material.icons.rounded.Checklist
-import androidx.compose.material.icons.rounded.Memory
-import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -34,17 +30,24 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.LayoutDirection
+import com.bitnet.mobile.ui.components.AppIcons
 import com.bitnet.mobile.ui.screens.ChatScreen
 import com.bitnet.mobile.ui.screens.ModelsScreen
-import com.bitnet.mobile.ui.screens.RequirementsScreen
 import com.bitnet.mobile.ui.screens.SettingsScreen
 
-enum class AppTab(val label: String, val title: String, val icon: ImageVector) {
-    MODELS("النماذج", "محرك بت نت (GGUF)", Icons.Rounded.Memory),
-    CHAT("المحادثة", "محادثة محلية", Icons.Rounded.ChatBubble),
-    REQUIREMENTS("المتطلبات", "متطلبات التشغيل", Icons.Rounded.Checklist),
-    SETTINGS("الإعدادات", "الضبط والاختبار", Icons.Rounded.Tune)
+enum class AppTab(
+    val label: String,
+    val title: String,
+    val icon: ImageVector,
+    val selectedIcon: ImageVector = icon
+) {
+    MODELS("النماذج", "النماذج", AppIcons.Memory),
+    CHAT("المحادثة", "المحادثة", AppIcons.ChatBubbleOutline, AppIcons.ChatBubbleFilled),
+    SETTINGS("الإعدادات", "الإعدادات", AppIcons.Settings)
 }
 
 @Composable
@@ -71,11 +74,22 @@ fun BitNetApp(
         }
     }
 
+    LaunchedEffect(state.openChatEvent) {
+        if (state.openChatEvent > 0L) {
+            currentTab = AppTab.CHAT
+        }
+    }
+
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
         Scaffold(
             modifier = Modifier.fillMaxSize(),
             containerColor = MaterialTheme.colorScheme.background,
-            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+            snackbarHost = {
+                SnackbarHost(
+                    hostState = snackbarHostState,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+                )
+            },
             topBar = {
                 CenterAlignedTopAppBar(
                     title = {
@@ -84,38 +98,31 @@ fun BitNetApp(
                             style = MaterialTheme.typography.titleLarge
                         )
                     },
-                    actions = {
-                        if (state.loadedModelInfo != null && currentTab != AppTab.CHAT) {
-                            IconButton(onClick = { currentTab = AppTab.CHAT }) {
-                                Icon(
-                                    imageVector = Icons.Rounded.AutoAwesome,
-                                    contentDescription = "الانتقال للمحادثة",
-                                    tint = MaterialTheme.colorScheme.primary
-                                )
-                            }
-                        }
-                    },
                     colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                        titleContentColor = MaterialTheme.colorScheme.onSurface
+                        containerColor = MaterialTheme.colorScheme.background,
+                        titleContentColor = MaterialTheme.colorScheme.onBackground
                     )
                 )
             },
             bottomBar = {
-                NavigationBar(
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-                ) {
+                NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
                     AppTab.entries.forEach { tab ->
+                        val isSelected = currentTab == tab
                         NavigationBarItem(
-                            selected = currentTab == tab,
+                            selected = isSelected,
                             onClick = { currentTab = tab },
                             icon = {
                                 Icon(
-                                    imageVector = tab.icon,
-                                    contentDescription = tab.label
+                                    imageVector = if (isSelected) tab.selectedIcon else tab.icon,
+                                    contentDescription = null
                                 )
                             },
-                            label = { Text(tab.label, style = MaterialTheme.typography.labelMedium) }
+                            label = {
+                                Text(
+                                    text = tab.label,
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            }
                         )
                     }
                 }
@@ -126,7 +133,11 @@ fun BitNetApp(
                     .fillMaxSize()
                     .padding(innerPadding)
             ) {
-                AnimatedContent(targetState = currentTab, label = "tab_switch") { tab ->
+                AnimatedContent(
+                    targetState = currentTab,
+                    transitionSpec = { fadeIn() togetherWith fadeOut() },
+                    label = "tab_switch"
+                ) { tab ->
                     when (tab) {
                         AppTab.MODELS -> ModelsScreen(
                             state = state,
@@ -138,9 +149,11 @@ fun BitNetApp(
                             onLoadModel = viewModel::loadModel,
                             onUnloadModel = viewModel::unloadModel,
                             onDeleteModel = viewModel::deleteStoredModel,
+                            onStartDownload = { m -> viewModel.startOrResumeDownload(m, autoLoadAfter = true) },
+                            onPauseDownload = viewModel::pauseDownload,
+                            onDiscardPartial = viewModel::discardPartialDownload,
                             onOpenChat = { currentTab = AppTab.CHAT },
-                            onOpenRequirements = { currentTab = AppTab.REQUIREMENTS },
-                            onRefresh = { viewModel.refreshDeviceAndModels(false) }
+                            onRefresh = { viewModel.refreshAll(reapplySmartConfig = false) }
                         )
 
                         AppTab.CHAT -> ChatScreen(
@@ -148,20 +161,22 @@ fun BitNetApp(
                             onSend = viewModel::sendMessage,
                             onStop = viewModel::stopGeneration,
                             onClear = viewModel::clearChat,
-                            onGoToModels = { currentTab = AppTab.MODELS }
-                        )
-
-                        AppTab.REQUIREMENTS -> RequirementsScreen(
-                            state = state,
-                            onRefresh = { viewModel.refreshDeviceAndModels(false) },
-                            onOpenModels = { currentTab = AppTab.MODELS }
+                            onGoToModels = { currentTab = AppTab.MODELS },
+                            onQuickDownloadRecommended = {
+                                val recId = state.smartProfile?.recommendedModelId
+                                val rec = com.bitnet.mobile.data.ModelCatalog.downloadableModels
+                                    .firstOrNull { it.id == recId }
+                                    ?: com.bitnet.mobile.data.ModelCatalog.downloadableModels.first()
+                                currentTab = AppTab.MODELS
+                                viewModel.startOrResumeDownload(rec, autoLoadAfter = true)
+                            }
                         )
 
                         AppTab.SETTINGS -> SettingsScreen(
                             state = state,
+                            onSetAutoTune = viewModel::setAutoTuneEnabled,
                             onUpdateConfig = viewModel::updateConfig,
-                            onApplyPreset = viewModel::applyPreset,
-                            onRunBenchmark = { pp, tg -> viewModel.runBenchmark(pp, tg) },
+                            onRunBenchmark = viewModel::runBenchmark,
                             onToggleDarkTheme = viewModel::toggleDarkTheme,
                             onToggleDynamicColor = viewModel::toggleDynamicColor
                         )

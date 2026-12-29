@@ -6,6 +6,12 @@ enum class CompatibilityLevel {
     UNSUPPORTED
 }
 
+enum class DeviceTier(val labelAr: String) {
+    COMPACT("اقتصادي"),
+    BALANCED("متوسط"),
+    FLAGSHIP("قوي")
+}
+
 data class GgufHeaderInfo(
     val isValid: Boolean,
     val errorMessage: String = "",
@@ -41,7 +47,6 @@ data class StoredModel(
             blockCount = header?.blockCount ?: 24,
             embeddingLength = header?.embeddingLength ?: 2048
         )
-        // Model weights + KV cache + runtime compute buffers overhead (~350 MB)
         return fileMb + kvMb + 350L
     }
 }
@@ -49,8 +54,7 @@ data class StoredModel(
 fun estimateKvCacheMb(ctxSize: Int, blockCount: Int, embeddingLength: Int): Long {
     val layers = blockCount.coerceAtLeast(8).toLong()
     val embd = embeddingLength.coerceAtLeast(512).toLong()
-    // Conservative FP16 K+V estimate (assuming typical GQA or MHA scaled safely)
-    val bytes = 2L * layers * embd * ctxSize.toLong() * 2L / 2L
+    val bytes = 2L * layers * embd * ctxSize.toLong()
     return (bytes / (1024L * 1024L)).coerceAtLeast(32L)
 }
 
@@ -65,7 +69,7 @@ data class InferenceConfig(
     val repeatPenalty: Float = 1.1f,
     val useMmap: Boolean = true,
     val useChatTemplate: Boolean = true,
-    val systemPrompt: String = "أنت مساعد ذكي يعمل محلياً بالكامل على جهاز أندرويد دون إنترنت. أجب بدقة ووضوح وبإيجاز مفيد."
+    val systemPrompt: String = "أنت مساعد ذكي يعمل محلياً على الجهاز دون إنترنت. أجب بدقة ووضوح وبإيجاز مفيد."
 )
 
 data class LoadedModelInfo(
@@ -95,9 +99,6 @@ data class GenerationStats(
 ) {
     val genTokensPerSec: Double
         get() = if (genMs > 1.0 && generatedTokens > 0) generatedTokens / (genMs / 1000.0) else 0.0
-
-    val promptTokensPerSec: Double
-        get() = if (promptMs > 1.0 && promptTokens > 0) promptTokens / (promptMs / 1000.0) else 0.0
 }
 
 data class BenchmarkResult(
@@ -123,50 +124,61 @@ data class ChatMessage(
     val stats: GenerationStats? = null
 )
 
-data class DeviceCheckItem(
-    val title: String,
-    val value: String,
-    val detail: String,
-    val status: CompatibilityLevel
-)
-
 data class DeviceReport(
     val primaryAbi: String,
-    val supportedAbis: List<String>,
     val isArm64: Boolean,
     val hasNeon: Boolean,
     val hasDotProd: Boolean,
     val hasFp16: Boolean,
     val hasI8mm: Boolean,
-    val hasSve: Boolean,
     val cpuCores: Int,
     val recommendedThreads: Int,
     val totalRamMb: Long,
     val availableRamMb: Long,
     val isLowRamDevice: Boolean,
     val freeStorageMb: Long,
-    val totalStorageMb: Long,
-    val androidVersion: String,
-    val sdkInt: Int,
-    val pageSizeKb: Int,
-    val deviceModel: String,
-    val checks: List<DeviceCheckItem>
+    val deviceModel: String
 )
 
-data class ModelRequirementEntry(
-    val title: String,
-    val category: String,
-    val params: String,
-    val diskSize: String,
-    val minRamGb: Float,
-    val recommendedRamGb: Float,
-    val armKernel: String,
-    val x86Kernel: String,
-    val languagesNote: String,
-    val notes: String,
-    val isBasicBitNet: Boolean = false,
-    val isSupportedOnArm: Boolean = true
+data class SmartProfile(
+    val tier: DeviceTier,
+    val config: InferenceConfig,
+    val summaryAr: String,
+    val reasonAr: String,
+    val recommendedModelId: String
 )
+
+data class DownloadableModel(
+    val id: String,
+    val title: String,
+    val subtitle: String,
+    val fileName: String,
+    val downloadUrl: String,
+    val sizeBytes: Long,
+    val minRamMb: Long,
+    val recommendedRamMb: Long,
+    val quantBadge: String,
+    val supportsArabicWell: Boolean,
+    val isOfficialBitNet: Boolean = false
+)
+
+enum class DownloadPhase {
+    DOWNLOADING,
+    VERIFYING,
+    PAUSED
+}
+
+data class DownloadState(
+    val modelId: String,
+    val fileName: String,
+    val phase: DownloadPhase,
+    val downloadedBytes: Long,
+    val totalBytes: Long,
+    val speedBytesPerSec: Long = 0L
+) {
+    val fraction: Float
+        get() = if (totalBytes > 0L) (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
+}
 
 data class PendingImport(
     val uriString: String,
@@ -182,7 +194,7 @@ fun formatBytesArabic(bytes: Long): String {
     val gb = mb * 1024.0
     return when {
         bytes >= gb -> String.format(java.util.Locale.US, "%.2f جيجابايت", bytes / gb)
-        bytes >= mb -> String.format(java.util.Locale.US, "%.1f ميجابايت", bytes / mb)
+        bytes >= mb -> String.format(java.util.Locale.US, "%.0f ميجابايت", bytes / mb)
         bytes >= kb -> String.format(java.util.Locale.US, "%.0f كيلوبايت", bytes / kb)
         else -> "$bytes بايت"
     }
@@ -190,8 +202,18 @@ fun formatBytesArabic(bytes: Long): String {
 
 fun formatMbArabic(mb: Long): String {
     return if (mb >= 1024L) {
-        String.format(java.util.Locale.US, "%.2f جيجابايت", mb / 1024.0)
+        String.format(java.util.Locale.US, "%.1f جيجابايت", mb / 1024.0)
     } else {
         "$mb ميجابايت"
+    }
+}
+
+fun formatSpeedArabic(bytesPerSec: Long): String {
+    if (bytesPerSec <= 0L) return ""
+    val mbPerSec = bytesPerSec / (1024.0 * 1024.0)
+    return if (mbPerSec >= 1.0) {
+        String.format(java.util.Locale.US, "%.1f م.ب/ث", mbPerSec)
+    } else {
+        String.format(java.util.Locale.US, "%.0f ك.ب/ث", bytesPerSec / 1024.0)
     }
 }

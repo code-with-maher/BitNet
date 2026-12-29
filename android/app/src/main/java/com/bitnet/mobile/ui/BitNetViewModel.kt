@@ -9,12 +9,20 @@ import com.bitnet.mobile.data.BitNetEngine
 import com.bitnet.mobile.data.ChatMessage
 import com.bitnet.mobile.data.DeviceInspector
 import com.bitnet.mobile.data.DeviceReport
+import com.bitnet.mobile.data.DownloadPhase
+import com.bitnet.mobile.data.DownloadState
+import com.bitnet.mobile.data.DownloadableModel
 import com.bitnet.mobile.data.GenerationStats
 import com.bitnet.mobile.data.InferenceConfig
 import com.bitnet.mobile.data.LoadedModelInfo
 import com.bitnet.mobile.data.MessageRole
+import com.bitnet.mobile.data.ModelCatalog
+import com.bitnet.mobile.data.ModelDownloader
 import com.bitnet.mobile.data.ModelRepository
 import com.bitnet.mobile.data.PendingImport
+import com.bitnet.mobile.data.SettingsStore
+import com.bitnet.mobile.data.SmartConfigTuner
+import com.bitnet.mobile.data.SmartProfile
 import com.bitnet.mobile.data.StoredModel
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -33,7 +41,11 @@ data class ImportProgress(
 
 data class MainUiState(
     val deviceReport: DeviceReport? = null,
+    val smartProfile: SmartProfile? = null,
+    val autoTuneEnabled: Boolean = true,
     val storedModels: List<StoredModel> = emptyList(),
+    val partialDownloadBytes: Map<String, Long> = emptyMap(),
+    val activeDownload: DownloadState? = null,
     val pendingImport: PendingImport? = null,
     val importProgress: ImportProgress? = null,
     val loadedModelPath: String? = null,
@@ -45,60 +57,145 @@ data class MainUiState(
     val messages: List<ChatMessage> = emptyList(),
     val lastStats: GenerationStats? = null,
     val benchmarkResult: BenchmarkResult? = null,
-    val nativeSystemInfo: String = "جارٍ فحص المحرك...",
     val statusBanner: String? = null,
-    val darkThemeOverride: Boolean = true,
+    val openChatEvent: Long = 0L,
+    val darkTheme: Boolean = true,
     val useDynamicColor: Boolean = false
 )
 
 class BitNetViewModel(application: Application) : AndroidViewModel(application) {
 
     private val repository = ModelRepository(application)
+    private val downloader = ModelDownloader(repository.modelsDir)
+    private val settingsStore = SettingsStore(application)
     private val engine = BitNetEngine()
     private val messageIdGen = AtomicLong(1L)
 
-    private val _uiState = MutableStateFlow(MainUiState())
+    private val _uiState = MutableStateFlow(
+        MainUiState(
+            autoTuneEnabled = settingsStore.autoTuneEnabled,
+            darkTheme = settingsStore.darkTheme,
+            useDynamicColor = settingsStore.dynamicColor
+        )
+    )
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
     private var importJob: Job? = null
+    private var downloadJob: Job? = null
     private var generationJob: Job? = null
 
     init {
-        refreshDeviceAndModels(applyRecommendedThreads = true)
-        viewModelScope.launch {
-            val info = engine.systemInfo()
-            _uiState.update { it.copy(nativeSystemInfo = info) }
-        }
+        refreshAll(reapplySmartConfig = true)
     }
 
-    fun refreshDeviceAndModels(applyRecommendedThreads: Boolean = false) {
+    fun refreshAll(reapplySmartConfig: Boolean = false) {
         viewModelScope.launch {
             val report = DeviceInspector.inspect(getApplication())
+            val profile = SmartConfigTuner.buildProfile(report, settingsStore.systemPrompt)
             val models = repository.listStoredModels()
+            val partials = ModelCatalog.downloadableModels.associate { m ->
+                m.id to downloader.partialBytesFor(m.fileName)
+            }.filterValues { it > 0L }
+
             _uiState.update { state ->
-                val updatedConfig = if (applyRecommendedThreads) {
-                    state.config.copy(threads = report.recommendedThreads)
-                } else {
-                    state.config
+                val nextConfig = when {
+                    state.autoTuneEnabled && reapplySmartConfig -> profile.config
+                    !state.autoTuneEnabled && reapplySmartConfig -> settingsStore.restoreManualConfig(profile.config)
+                    else -> state.config
                 }
                 state.copy(
                     deviceReport = report,
+                    smartProfile = profile,
                     storedModels = models,
-                    config = updatedConfig
+                    partialDownloadBytes = partials,
+                    config = nextConfig
                 )
             }
         }
     }
 
+    fun setAutoTuneEnabled(enabled: Boolean) {
+        settingsStore.autoTuneEnabled = enabled
+        val profile = _uiState.value.smartProfile
+        val nextConfig = when {
+            enabled && profile != null -> profile.config.copy(systemPrompt = _uiState.value.config.systemPrompt)
+            !enabled -> settingsStore.restoreManualConfig(_uiState.value.config)
+            else -> _uiState.value.config
+        }
+        _uiState.update { it.copy(autoTuneEnabled = enabled, config = nextConfig) }
+        viewModelScope.launch { engine.updateSampler(nextConfig) }
+        showMessage(
+            if (enabled) "تم تفعيل الضبط الذكي المتوافق مع جهازك."
+            else "تم تفعيل الضبط اليدوي للإعدادات."
+        )
+    }
+
+    fun startOrResumeDownload(model: DownloadableModel, autoLoadAfter: Boolean = false) {
+        if (_uiState.value.activeDownload != null || _uiState.value.importProgress != null) {
+            showMessage("يوجد تنزيل أو استيراد قيد التنفيذ حالياً.")
+            return
+        }
+        val report = _uiState.value.deviceReport
+        if (report != null && !report.isArm64) {
+            showMessage("تنبيه: هذا الجهاز ليس 64-بت (arm64-v8a) وقد لا يعمل النموذج عليه.")
+        }
+
+        val existing = downloader.partialBytesFor(model.fileName)
+        _uiState.update {
+            it.copy(
+                activeDownload = DownloadState(
+                    modelId = model.id,
+                    fileName = model.fileName,
+                    phase = DownloadPhase.DOWNLOADING,
+                    downloadedBytes = existing,
+                    totalBytes = model.sizeBytes
+                )
+            )
+        }
+
+        downloadJob?.cancel()
+        downloadJob = viewModelScope.launch {
+            val result = downloader.download(model) { progress ->
+                _uiState.update { it.copy(activeDownload = progress) }
+            }
+            _uiState.update { it.copy(activeDownload = null) }
+            result.onSuccess { stored ->
+                refreshAll(reapplySmartConfig = false)
+                showMessage("اكتمل تنزيل «${model.title}».")
+                if (autoLoadAfter) {
+                    loadModel(stored)
+                }
+            }.onFailure { err ->
+                refreshAll(reapplySmartConfig = false)
+                showMessage(err.localizedMessage ?: "تعذّر إكمال التنزيل.")
+            }
+        }
+    }
+
+    fun pauseDownload() {
+        downloadJob?.cancel()
+        downloadJob = null
+        _uiState.update { it.copy(activeDownload = null) }
+        refreshAll(reapplySmartConfig = false)
+        showMessage("تم إيقاف التنزيل مؤقتاً. يمكنك الاستئناف في أي وقت.")
+    }
+
+    fun discardPartialDownload(model: DownloadableModel) {
+        if (_uiState.value.activeDownload?.modelId == model.id) {
+            downloadJob?.cancel()
+            downloadJob = null
+            _uiState.update { it.copy(activeDownload = null) }
+        }
+        downloader.deletePartial(model.fileName)
+        refreshAll(reapplySmartConfig = false)
+        showMessage("تم حذف التنزيل المؤقت.")
+    }
+
     fun inspectSelectedUri(uri: Uri) {
         viewModelScope.launch {
             repository.inspectUriForImport(uri)
-                .onSuccess { pending ->
-                    _uiState.update { it.copy(pendingImport = pending) }
-                }
-                .onFailure { err ->
-                    showMessage("تعذّر فحص الملف: ${err.localizedMessage ?: "خطأ غير معروف"}")
-                }
+                .onSuccess { pending -> _uiState.update { it.copy(pendingImport = pending) } }
+                .onFailure { err -> showMessage(err.localizedMessage ?: "تعذّر فحص الملف.") }
         }
     }
 
@@ -118,19 +215,14 @@ class BitNetViewModel(application: Application) : AndroidViewModel(application) 
         importJob = viewModelScope.launch {
             val result = repository.importUriToAppStorage(pending) { frac, copied, total ->
                 _uiState.update {
-                    it.copy(
-                        importProgress = ImportProgress(pending.displayName, frac, copied, total)
-                    )
+                    it.copy(importProgress = ImportProgress(pending.displayName, frac, copied, total))
                 }
             }
             _uiState.update { it.copy(importProgress = null) }
             result.onSuccess { model ->
-                val models = repository.listStoredModels()
-                _uiState.update { it.copy(storedModels = models) }
-                showMessage("تم استيراد النموذج بنجاح: ${model.displayName}")
-                if (autoLoadAfter) {
-                    loadModel(model)
-                }
+                refreshAll(reapplySmartConfig = false)
+                showMessage("تمت إضافة «${model.displayName}».")
+                if (autoLoadAfter) loadModel(model)
             }.onFailure { err ->
                 showMessage(err.localizedMessage ?: "فشل استيراد ملف GGUF.")
             }
@@ -141,42 +233,36 @@ class BitNetViewModel(application: Application) : AndroidViewModel(application) 
         importJob?.cancel()
         importJob = null
         _uiState.update { it.copy(importProgress = null) }
-        showMessage("تم إلغاء الاستيراد وحذف الملف المؤقت.")
+        showMessage("تم إلغاء الاستيراد.")
     }
 
     fun loadFromDirectPath(path: String) {
         viewModelScope.launch {
             repository.inspectDirectPath(path)
-                .onSuccess { model ->
-                    loadModel(model)
-                }
-                .onFailure { err ->
-                    showMessage(err.localizedMessage ?: "تعذّر فتح المسار المحدد.")
-                }
+                .onSuccess { model -> loadModel(model) }
+                .onFailure { err -> showMessage(err.localizedMessage ?: "تعذّر فتح المسار.") }
         }
     }
 
     fun loadModel(model: StoredModel) {
         if (_uiState.value.isLoadingModel) return
         if (_uiState.value.isGenerating) stopGeneration()
-        val report = _uiState.value.deviceReport
-        if (report != null && !report.isArm64) {
-            showMessage("تنبيه: هذا الجهاز ليس arm64-v8a؛ قد يفشل تحميل المكتبة الأصلية.")
+
+        val state = _uiState.value
+        val effectiveConfig = if (state.autoTuneEnabled) {
+            SmartConfigTuner.tuneForModel(state.deviceReport, state.config, model)
+        } else {
+            state.config
         }
 
-        _uiState.update { it.copy(isLoadingModel = true) }
-        val config = _uiState.value.config
+        _uiState.update { it.copy(isLoadingModel = true, config = effectiveConfig) }
         viewModelScope.launch {
-            engine.loadModel(model.path, config)
+            engine.loadModel(model.path, effectiveConfig)
                 .onSuccess { info ->
                     val introNote = ChatMessage(
                         id = messageIdGen.getAndIncrement(),
                         role = MessageRole.SYSTEM_NOTE,
-                        text = buildString {
-                            append("تم تحميل «${info.name.ifBlank { model.displayName }}»")
-                            if (info.arch.isNotBlank()) append(" • المعمارية: ${info.arch}")
-                            append(" • السياق: ${info.nCtx} • الخيوط: ${info.nThreads}")
-                        }
+                        text = "تم تشغيل «${model.displayName}»"
                     )
                     _uiState.update {
                         it.copy(
@@ -184,15 +270,15 @@ class BitNetViewModel(application: Application) : AndroidViewModel(application) 
                             loadedModelPath = model.path,
                             loadedModelInfo = info,
                             messages = listOf(introNote),
-                            lastStats = GenerationStats(ctxUsed = 0, ctxMax = info.nCtx)
+                            lastStats = GenerationStats(ctxUsed = 0, ctxMax = info.nCtx),
+                            openChatEvent = it.openChatEvent + 1L
                         )
                     }
-                    refreshDeviceAndModels()
-                    showMessage("النموذج جاهز الآن للمحادثة.")
+                    refreshAll(reapplySmartConfig = false)
                 }
                 .onFailure { err ->
                     _uiState.update { it.copy(isLoadingModel = false) }
-                    showMessage(err.localizedMessage ?: "فشل تحميل النموذج.")
+                    showMessage(err.localizedMessage ?: "تعذّر تشغيل النموذج.")
                 }
         }
     }
@@ -205,11 +291,12 @@ class BitNetViewModel(application: Application) : AndroidViewModel(application) 
                 it.copy(
                     loadedModelPath = null,
                     loadedModelInfo = null,
-                    lastStats = null
+                    lastStats = null,
+                    benchmarkResult = null
                 )
             }
-            refreshDeviceAndModels()
-            showMessage("تم تفريغ النموذج وتحرير الذاكرة.")
+            refreshAll(reapplySmartConfig = false)
+            showMessage("تم إيقاف النموذج وتحرير الذاكرة.")
         }
     }
 
@@ -218,13 +305,18 @@ class BitNetViewModel(application: Application) : AndroidViewModel(application) 
             if (_uiState.value.loadedModelPath == model.path) {
                 engine.unload()
                 _uiState.update {
-                    it.copy(loadedModelPath = null, loadedModelInfo = null, lastStats = null)
+                    it.copy(
+                        loadedModelPath = null,
+                        loadedModelInfo = null,
+                        lastStats = null,
+                        benchmarkResult = null
+                    )
                 }
             }
             val deleted = repository.deleteModel(model.path)
             if (deleted) {
-                refreshDeviceAndModels()
-                showMessage("تم حذف ${model.fileName} وتحرير المساحة.")
+                refreshAll(reapplySmartConfig = false)
+                showMessage("تم حذف «${model.displayName}».")
             } else {
                 showMessage("لا يمكن حذف ملف خارج تخزين التطبيق.")
             }
@@ -235,7 +327,7 @@ class BitNetViewModel(application: Application) : AndroidViewModel(application) 
         val prompt = rawPrompt.trim()
         if (prompt.isEmpty() || _uiState.value.isGenerating) return
         if (_uiState.value.loadedModelInfo == null) {
-            showMessage("يرجى اختيار وتحميل نموذج GGUF أولاً من تبويب «النماذج».")
+            showMessage("اختر نموذجاً أو نزّله أولاً لبدء المحادثة.")
             return
         }
 
@@ -245,7 +337,7 @@ class BitNetViewModel(application: Application) : AndroidViewModel(application) 
             text = prompt
         )
         val assistantId = messageIdGen.getAndIncrement()
-        val assistantPlaceholder = ChatMessage(
+        val placeholder = ChatMessage(
             id = assistantId,
             role = MessageRole.ASSISTANT,
             text = "",
@@ -255,7 +347,7 @@ class BitNetViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update {
             it.copy(
                 isGenerating = true,
-                messages = it.messages + userMsg + assistantPlaceholder
+                messages = it.messages + userMsg + placeholder
             )
         }
 
@@ -276,7 +368,7 @@ class BitNetViewModel(application: Application) : AndroidViewModel(application) 
 
             result.onSuccess { stats ->
                 val finalText = acc.toString().ifBlank {
-                    if (stats.stopped) "(تم إيقاف التوليد)" else "(لم يُنتَج أي نص)"
+                    if (stats.stopped) "(تم إيقاف الرد)" else "(لم يُنتَج نص)"
                 }
                 _uiState.update { state ->
                     state.copy(
@@ -298,7 +390,7 @@ class BitNetViewModel(application: Application) : AndroidViewModel(application) 
                         messages = state.messages.map { m ->
                             if (m.id == assistantId) {
                                 m.copy(
-                                    text = "خطأ أثناء التوليد: ${err.localizedMessage ?: "خطأ غير معروف"}",
+                                    text = "حدث خطأ أثناء التوليد: ${err.localizedMessage ?: "خطأ غير معروف"}",
                                     isStreaming = false
                                 )
                             } else {
@@ -320,9 +412,7 @@ class BitNetViewModel(application: Application) : AndroidViewModel(application) 
         val cfg = _uiState.value.config
         viewModelScope.launch {
             val info = _uiState.value.loadedModelInfo
-            if (info != null) {
-                engine.resetChat(cfg)
-            }
+            if (info != null) engine.resetChat(cfg)
             _uiState.update {
                 it.copy(
                     messages = if (info != null) {
@@ -330,12 +420,10 @@ class BitNetViewModel(application: Application) : AndroidViewModel(application) 
                             ChatMessage(
                                 id = messageIdGen.getAndIncrement(),
                                 role = MessageRole.SYSTEM_NOTE,
-                                text = "تم مسح المحادثة وإعادة تهيئة الذاكرة المؤقتة (KV Cache)."
+                                text = "محادثة جديدة"
                             )
                         )
-                    } else {
-                        emptyList()
-                    },
+                    } else emptyList(),
                     lastStats = info?.let { m -> GenerationStats(ctxUsed = 0, ctxMax = m.nCtx) }
                 )
             }
@@ -345,80 +433,42 @@ class BitNetViewModel(application: Application) : AndroidViewModel(application) 
     fun updateConfig(transform: (InferenceConfig) -> InferenceConfig) {
         val next = transform(_uiState.value.config)
         _uiState.update { it.copy(config = next) }
-        viewModelScope.launch {
-            engine.updateSampler(next)
+        if (!_uiState.value.autoTuneEnabled) {
+            settingsStore.saveManualConfig(next)
+        } else {
+            settingsStore.systemPrompt = next.systemPrompt
         }
+        viewModelScope.launch { engine.updateSampler(next) }
     }
 
-    fun applyPreset(preset: String) {
-        val cores = _uiState.value.deviceReport?.recommendedThreads ?: 4
-        when (preset) {
-            "fast" -> updateConfig {
-                it.copy(
-                    contextSize = 1024,
-                    threads = cores,
-                    batchSize = 128,
-                    maxTokens = 160,
-                    temperature = 0.6f,
-                    topP = 0.85f,
-                    topK = 32,
-                    repeatPenalty = 1.1f
-                )
-            }
-            "balanced" -> updateConfig {
-                it.copy(
-                    contextSize = 2048,
-                    threads = cores,
-                    batchSize = 256,
-                    maxTokens = 256,
-                    temperature = 0.7f,
-                    topP = 0.9f,
-                    topK = 40,
-                    repeatPenalty = 1.1f
-                )
-            }
-            "precise" -> updateConfig {
-                it.copy(
-                    contextSize = 2048,
-                    threads = cores,
-                    batchSize = 256,
-                    maxTokens = 384,
-                    temperature = 0.2f,
-                    topP = 0.8f,
-                    topK = 20,
-                    repeatPenalty = 1.05f
-                )
-            }
-        }
-        showMessage("تم تطبيق الإعدادات المسبقة. أعد تحميل النموذج لتطبيق السياق والخيوط.")
-    }
-
-    fun runBenchmark(nPrompt: Int = 64, nGen: Int = 32) {
+    fun runBenchmark() {
         if (_uiState.value.isBenchmarking || _uiState.value.isGenerating) return
         if (_uiState.value.loadedModelInfo == null) {
-            showMessage("يرجى تحميل نموذج أولاً قبل تشغيل اختبار الأداء.")
+            showMessage("شغّل نموذجاً أولاً لإجراء القياس.")
             return
         }
         _uiState.update { it.copy(isBenchmarking = true, benchmarkResult = null) }
         val threads = _uiState.value.config.threads
         viewModelScope.launch {
-            engine.benchmark(nPrompt, nGen, threads)
-                .onSuccess { res ->
-                    _uiState.update { it.copy(isBenchmarking = false, benchmarkResult = res) }
-                }
+            engine.benchmark(64, 32, threads)
+                .onSuccess { res -> _uiState.update { it.copy(isBenchmarking = false, benchmarkResult = res) } }
                 .onFailure { err ->
                     _uiState.update { it.copy(isBenchmarking = false) }
-                    showMessage(err.localizedMessage ?: "فشل اختبار الأداء.")
+                    showMessage(err.localizedMessage ?: "تعذّر إجراء الاختبار.")
                 }
         }
     }
 
     fun toggleDarkTheme() {
-        _uiState.update { it.copy(darkThemeOverride = !it.darkThemeOverride) }
+        val next = !_uiState.value.darkTheme
+        settingsStore.darkTheme = next
+        _uiState.update { it.copy(darkTheme = next) }
     }
 
     fun toggleDynamicColor() {
-        _uiState.update { it.copy(useDynamicColor = !it.useDynamicColor) }
+        val next = !_uiState.value.useDynamicColor
+        settingsStore.dynamicColor = next
+        _uiState.update { it.copy(useDynamicColor = next) }
     }
 
     fun consumeStatusBanner() {
@@ -430,6 +480,8 @@ class BitNetViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     override fun onCleared() {
+        downloadJob?.cancel()
+        importJob?.cancel()
         engine.requestStop()
         engine.close()
         super.onCleared()
