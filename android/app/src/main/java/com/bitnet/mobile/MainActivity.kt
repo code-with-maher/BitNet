@@ -19,7 +19,7 @@ class MainActivity : ComponentActivity() {
             val vm: BitNetViewModel = viewModel()
             val state by vm.uiState.collectAsState()
             BitNetMobileTheme(
-                darkTheme = state.darkThemeOverride,
+                darkTheme = state.darkTheme,
                 dynamicColor = state.useDynamicColor
             ) {
                 BitNetApp(viewModel = vm, state = state)

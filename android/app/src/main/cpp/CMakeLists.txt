@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.31.6)
 
-project("bitnet_jni" VERSION 1.0.0 LANGUAGES C CXX)
+project("bitnet_jni" VERSION 2.0.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -15,6 +15,10 @@ if(NOT EXISTS "${LLAMA_SRC}/CMakeLists.txt")
     message(FATAL_ERROR "llama.cpp submodule not found at ${LLAMA_SRC}")
 endif()
 
+# Strip dead code and hide non-JNI C++ symbols across the entire static build
+set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -O3 -ffunction-sections -fdata-sections -fvisibility=hidden")
+set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 -ffunction-sections -fdata-sections -fvisibility=hidden -fvisibility-inlines-hidden")
+
 # Portable ARM64 NEON + BitNet I2_S build (works on all arm64-v8a Android devices)
 set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
 set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
@@ -27,8 +31,9 @@ set(GGML_BITNET_X86_TL2 OFF CACHE BOOL "" FORCE)
 set(GGML_CCACHE OFF CACHE BOOL "" FORCE)
 set(GGML_STATIC ON CACHE BOOL "" FORCE)
 
+# Disable llama-common, httplib, jinja, server, tools & tests to drastically cut APK size
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-set(LLAMA_BUILD_COMMON ON CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
@@ -47,27 +52,30 @@ add_library(${PROJECT_NAME} SHARED
 
 target_compile_options(${PROJECT_NAME} PRIVATE
     -O3
+    -ffunction-sections
+    -fdata-sections
+    -fvisibility=hidden
+    -fvisibility-inlines-hidden
+    -fno-rtti
     -fexceptions
-    -frtti
 )
 
-# Android 15/16/17 16 KB page size alignment
+# Dead-strip unused code, hide static lib symbols, strip debug info, and align for 16 KB pages
 target_link_options(${PROJECT_NAME} PRIVATE
+    -Wl,--gc-sections
+    -Wl,--exclude-libs,ALL
     -Wl,-z,max-page-size=16384
+    -Wl,-s
 )
 
 target_include_directories(${PROJECT_NAME} PRIVATE
     "${BITNET_ROOT}/include"
-    "${LLAMA_SRC}"
-    "${LLAMA_SRC}/common"
     "${LLAMA_SRC}/include"
     "${LLAMA_SRC}/ggml/include"
-    "${LLAMA_SRC}/ggml/src"
 )
 
 target_link_libraries(${PROJECT_NAME}
     llama
-    llama-common
     android
     log
 )

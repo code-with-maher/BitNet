@@ -3,6 +3,8 @@ package com.bitnet.mobile.ui.screens
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -11,22 +13,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AddCircleOutline
-import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.FolderOpen
-import androidx.compose.material.icons.rounded.Info
-import androidx.compose.material.icons.rounded.Memory
-import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.StopCircle
-import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -39,31 +30,44 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.bitnet.mobile.data.CompatibilityLevel
+import com.bitnet.mobile.data.DownloadPhase
+import com.bitnet.mobile.data.DownloadState
+import com.bitnet.mobile.data.DownloadableModel
+import com.bitnet.mobile.data.ModelCatalog
 import com.bitnet.mobile.data.PendingImport
+import com.bitnet.mobile.data.SmartConfigTuner
 import com.bitnet.mobile.data.StoredModel
 import com.bitnet.mobile.data.formatBytesArabic
 import com.bitnet.mobile.data.formatMbArabic
+import com.bitnet.mobile.data.formatSpeedArabic
 import com.bitnet.mobile.ui.MainUiState
-import com.bitnet.mobile.ui.theme.BitNetAmber
-import com.bitnet.mobile.ui.theme.BitNetEmerald
-import com.bitnet.mobile.ui.theme.BitNetRed
+import com.bitnet.mobile.ui.components.AppIcons
+import com.bitnet.mobile.ui.theme.LocalStatusColors
 
 @Composable
 fun ModelsScreen(
@@ -76,191 +80,114 @@ fun ModelsScreen(
     onLoadModel: (StoredModel) -> Unit,
     onUnloadModel: () -> Unit,
     onDeleteModel: (StoredModel) -> Unit,
+    onStartDownload: (DownloadableModel) -> Unit,
+    onPauseDownload: () -> Unit,
+    onDiscardPartial: (DownloadableModel) -> Unit,
     onOpenChat: () -> Unit,
-    onOpenRequirements: () -> Unit,
     onRefresh: () -> Unit
 ) {
+    var selectedSegment by rememberSaveable { mutableIntStateOf(if (state.storedModels.isEmpty()) 1 else 0) }
     var showDirectPathDialog by remember { mutableStateOf(false) }
     var directPathInput by remember { mutableStateOf("") }
     var modelToDelete by remember { mutableStateOf<StoredModel?>(null) }
 
     val report = state.deviceReport
+    val recommendedId = state.smartProfile?.recommendedModelId
+    val sortedCatalog = remember(report, recommendedId) {
+        ModelCatalog.downloadableModels.sortedWith(
+            compareBy<DownloadableModel> {
+                when {
+                    it.id == recommendedId -> 0
+                    it.isOfficialBitNet -> 1
+                    else -> 2
+                }
+            }.thenBy {
+                SmartConfigTuner.evaluateCompatibility(it, report).ordinal
+            }.thenBy { it.sizeBytes }
+        )
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Active Engine Hero Card
-        item {
-            Card(
-                shape = RoundedCornerShape(22.dp),
-                colors = CardDefaults.cardColors(
-                    containerColor = if (state.loadedModelInfo != null) {
-                        MaterialTheme.colorScheme.primaryContainer
-                    } else {
-                        MaterialTheme.colorScheme.surfaceContainer
-                    }
-                ),
-                border = BorderStroke(
-                    width = 1.dp,
-                    color = if (state.loadedModelInfo != null) {
-                        MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)
-                    } else {
-                        MaterialTheme.colorScheme.outlineVariant
-                    }
-                )
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(18.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Memory,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(26.dp)
-                            )
-                            Text(
-                                text = if (state.loadedModelInfo != null) "النموذج محمّل وجاهز" else "محرك BitNet.cpp جاهز",
-                                style = MaterialTheme.typography.titleMedium
-                            )
-                        }
-                        if (report != null) {
-                            StatusBadge(
-                                text = if (report.isArm64) "ARM64" else report.primaryAbi,
-                                level = if (report.isArm64) CompatibilityLevel.READY else CompatibilityLevel.UNSUPPORTED
-                            )
-                        }
-                    }
-
-                    val info = state.loadedModelInfo
-                    if (state.isLoadingModel) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.5.dp)
-                            Text(
-                                text = "جارٍ تحميل النموذج في الذاكرة وتهيئة KV Cache...",
-                                style = MaterialTheme.typography.bodyMedium
-                            )
-                        }
-                    } else if (info != null) {
-                        Text(
-                            text = info.name.ifBlank { info.desc },
-                            style = MaterialTheme.typography.titleLarge,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = buildString {
-                                if (info.arch.isNotBlank()) append("المعمارية: ${info.arch} • ")
-                                append("الحجم: ${formatBytesArabic(info.sizeBytes)} • ")
-                                append("السياق: ${info.nCtx} • الخيوط: ${info.nThreads}")
-                            },
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
-                        )
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Button(
-                                onClick = onOpenChat,
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Icon(Icons.Rounded.PlayArrow, contentDescription = null)
-                                Spacer(Modifier.width(6.dp))
-                                Text("بدء المحادثة")
-                            }
-                            OutlinedButton(onClick = onUnloadModel) {
-                                Icon(Icons.Rounded.StopCircle, contentDescription = null)
-                                Spacer(Modifier.width(6.dp))
-                                Text("تفريغ")
-                            }
-                        }
-                    } else {
-                        Text(
-                            text = "اختر أي ملف نموذج بصيغة GGUF من جهازك (مثل BitNet-b1.58-2B-4T بنمط I2_S أو أي نموذج Qwen / Gemma / Llama القياسي).",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-
-                    if (report != null) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            MetricChip(
-                                label = "RAM المتاحة",
-                                value = formatMbArabic(report.availableRamMb),
-                                modifier = Modifier.weight(1f)
-                            )
-                            MetricChip(
-                                label = "التخزين الحر",
-                                value = formatMbArabic(report.freeStorageMb),
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        // Import Actions Row
-        item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Button(
-                    onClick = onPickGguf,
-                    enabled = state.importProgress == null && !state.isLoadingModel,
-                    modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(vertical = 14.dp, horizontal = 12.dp)
-                ) {
-                    Icon(Icons.Rounded.FolderOpen, contentDescription = null)
-                    Spacer(Modifier.width(8.dp))
-                    Text("اختيار ملف GGUF")
-                }
-                FilledTonalButton(
-                    onClick = { showDirectPathDialog = true },
-                    enabled = state.importProgress == null && !state.isLoadingModel,
-                    contentPadding = PaddingValues(vertical = 14.dp, horizontal = 14.dp)
-                ) {
-                    Icon(Icons.Rounded.AddCircleOutline, contentDescription = null)
-                    Spacer(Modifier.width(6.dp))
-                    Text("مسار مباشر")
-                }
-            }
-        }
-
-        // Import Progress Banner
-        state.importProgress?.let { prog ->
+        // Active or loading model banner (only when relevant)
+        if (state.isLoadingModel || state.loadedModelInfo != null) {
             item {
                 Card(
-                    shape = RoundedCornerShape(18.dp),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.secondaryContainer
-                    )
+                    shape = RoundedCornerShape(24.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)
                 ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(16.dp),
+                            .padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        if (state.isLoadingModel) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+                            ) {
+                                CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.5.dp)
+                                Text(
+                                    text = "جارٍ تجهيز النموذج للمحادثة...",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                            }
+                        } else {
+                            val info = state.loadedModelInfo
+                            if (info != null) {
+                                Text(
+                                    text = info.name.ifBlank { info.desc },
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Button(
+                                        onClick = onOpenChat,
+                                        modifier = Modifier.weight(1f).sizeIn(minHeight = 48.dp)
+                                    ) {
+                                        Icon(AppIcons.ChatBubbleFilled, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(8.dp))
+                                        Text("متابعة المحادثة")
+                                    }
+                                    OutlinedButton(
+                                        onClick = onUnloadModel,
+                                        modifier = Modifier.sizeIn(minHeight = 48.dp)
+                                    ) {
+                                        Icon(AppIcons.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("إيقاف")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Active local file import progress
+        state.importProgress?.let { prog ->
+            item {
+                Card(
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp)
+                            .semantics { liveRegion = LiveRegionMode.Polite },
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Row(
@@ -270,157 +197,189 @@ fun ModelsScreen(
                         ) {
                             Text(
                                 text = "جارٍ استيراد: ${prog.fileName}",
-                                style = MaterialTheme.typography.titleMedium,
+                                style = MaterialTheme.typography.labelLarge,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f)
                             )
-                            IconButton(onClick = onCancelImport) {
-                                Icon(Icons.Rounded.Close, contentDescription = "إلغاء الاستيراد")
+                            IconButton(
+                                onClick = onCancelImport,
+                                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            ) {
+                                Icon(AppIcons.Close, contentDescription = "إلغاء الاستيراد")
                             }
                         }
                         if (prog.totalBytes > 0L) {
-                            LinearProgressIndicator(
-                                progress = { prog.fraction },
-                                modifier = Modifier.fillMaxWidth()
-                            )
+                            LinearProgressIndicator(progress = { prog.fraction }, modifier = Modifier.fillMaxWidth())
                             Text(
                                 text = "${(prog.fraction * 100).toInt()}% • ${formatBytesArabic(prog.copiedBytes)} من ${formatBytesArabic(prog.totalBytes)}",
-                                style = MaterialTheme.typography.bodyMedium
+                                style = MaterialTheme.typography.labelMedium
                             )
                         } else {
                             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                            Text(
-                                text = "تم نسخ ${formatBytesArabic(prog.copiedBytes)}",
-                                style = MaterialTheme.typography.bodyMedium
-                            )
                         }
                     }
                 }
             }
         }
 
-        // Quick BitNet Basic Requirements Summary Card
+        // Clean segmented pill switcher
         item {
-            val ramOk = report != null && report.totalRamMb >= 3000L
-            Card(
-                shape = RoundedCornerShape(18.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                SegmentedButton(
+                    selected = selectedSegment == 0,
+                    onClick = { selectedSegment = 0 },
+                    shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                    modifier = Modifier.sizeIn(minHeight = 48.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                    Text("نماذجي (${state.storedModels.size})")
+                }
+                SegmentedButton(
+                    selected = selectedSegment == 1,
+                    onClick = { selectedSegment = 1 },
+                    shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                    modifier = Modifier.sizeIn(minHeight = 48.dp)
+                ) {
+                    Text("تنزيل بنقرة")
+                }
+            }
+        }
+
+        if (selectedSegment == 0) {
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Button(
+                        onClick = onPickGguf,
+                        enabled = state.importProgress == null && state.activeDownload == null && !state.isLoadingModel,
+                        modifier = Modifier.weight(1f).sizeIn(minHeight = 48.dp)
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        Icon(AppIcons.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("ملف من الجهاز")
+                    }
+                    FilledTonalButton(
+                        onClick = { showDirectPathDialog = true },
+                        enabled = state.importProgress == null && !state.isLoadingModel,
+                        modifier = Modifier.sizeIn(minHeight = 48.dp)
+                    ) {
+                        Icon(AppIcons.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("مسار")
+                    }
+                    IconButton(
+                        onClick = onRefresh,
+                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                    ) {
+                        Icon(AppIcons.Refresh, contentDescription = "تحديث النماذج")
+                    }
+                }
+            }
+
+            if (state.storedModels.isEmpty()) {
+                item {
+                    Card(
+                        shape = RoundedCornerShape(22.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.Info,
+                                imageVector = AppIcons.Download,
                                 contentDescription = null,
-                                tint = MaterialTheme.colorScheme.secondary
+                                modifier = Modifier.size(34.dp),
+                                tint = MaterialTheme.colorScheme.primary
                             )
+                            Text("لا توجد نماذج محفوظة", style = MaterialTheme.typography.titleMedium)
                             Text(
-                                text = "متطلبات نموذج BitNet الأساسي",
-                                style = MaterialTheme.typography.titleMedium
+                                text = "نزّل النموذج الأنسب لجهازك بنقرة واحدة وسيبدأ التشغيل تلقائياً.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                            val rec = sortedCatalog.firstOrNull()
+                            if (rec != null) {
+                                Button(
+                                    onClick = {
+                                        selectedSegment = 1
+                                        onStartDownload(rec)
+                                    },
+                                    enabled = state.activeDownload == null,
+                                    modifier = Modifier.fillMaxWidth().sizeIn(minHeight = 48.dp)
+                                ) {
+                                    Icon(AppIcons.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("تنزيل وتشغيل ${rec.title}")
+                                }
+                            }
                         }
-                        StatusBadge(
-                            text = if (ramOk) "متوافق" else "ذاكرة محدودة",
-                            level = if (ramOk) CompatibilityLevel.READY else CompatibilityLevel.CAUTION
-                        )
                     }
-                    Text(
-                        text = "• النموذج: BitNet-b1.58-2B-4T (صيغة GGUF / I2_S)\n" +
-                            "• الذاكرة: 3 جيجابايت RAM كحد أدنى (موصى به 4+ جيجابايت)\n" +
-                            "• التخزين: ~1.2 جيجابايت للنموذج (موصى به 2 جيجابايت حرة)\n" +
-                            "• المعالج: ARM64 (arm64-v8a) مع NEON • ملاحظة: للعربية يُنصح أيضاً بنماذج Qwen أو Gemma بصيغة GGUF.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                }
+            } else {
+                items(state.storedModels, key = { it.path }) { model ->
+                    StoredModelCard(
+                        model = model,
+                        ctxSize = state.config.contextSize,
+                        isLoaded = state.loadedModelPath == model.path,
+                        isLoading = state.isLoadingModel,
+                        totalRamMb = report?.totalRamMb ?: 0L,
+                        onLoad = { onLoadModel(model) },
+                        onUnload = onUnloadModel,
+                        onDelete = { modelToDelete = model }
                     )
-                    TextButton(onClick = onOpenRequirements) {
-                        Text("عرض جميع المتطلبات وفحص الجهاز الكامل")
-                    }
-                }
-            }
-        }
-
-        // Stored Models Header
-        item {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 4.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "النماذج المحفوظة (${state.storedModels.size})",
-                    style = MaterialTheme.typography.titleMedium
-                )
-                IconButton(onClick = onRefresh) {
-                    Icon(Icons.Rounded.Refresh, contentDescription = "تحديث القائمة")
-                }
-            }
-        }
-
-        if (state.storedModels.isEmpty()) {
-            item {
-                Card(
-                    shape = RoundedCornerShape(18.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(24.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.FolderOpen,
-                            contentDescription = null,
-                            modifier = Modifier.size(36.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Text(
-                            text = "لا توجد نماذج GGUF مستوردة بعد",
-                            style = MaterialTheme.typography.titleMedium
-                        )
-                        Text(
-                            text = "اضغط «اختيار ملف GGUF» لاستيراد ملف نموذج من الهاتف، وسيقوم التطبيق بفحص ترويسته والتحقق من توافقه مع ذاكرة جهازك قبل النسخ.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
                 }
             }
         } else {
-            items(state.storedModels, key = { it.path }) { model ->
-                StoredModelCard(
-                    model = model,
-                    ctxSize = state.config.contextSize,
-                    isLoaded = state.loadedModelPath == model.path,
-                    isLoading = state.isLoadingModel,
-                    availableRamMb = report?.totalRamMb ?: 0L,
-                    onLoad = { onLoadModel(model) },
-                    onUnload = onUnloadModel,
-                    onDelete = { modelToDelete = model }
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    SectionHeading("جاهزة للتشغيل الفوري")
+                    if (report != null) {
+                        MetaPill("متاح ${formatMbArabic(report.freeStorageMb)}")
+                    }
+                }
+            }
+
+            items(sortedCatalog, key = { it.id }) { catalogModel ->
+                val storedMatch = state.storedModels.firstOrNull {
+                    it.fileName.equals(catalogModel.fileName, ignoreCase = true)
+                }
+                val partialBytes = state.partialDownloadBytes[catalogModel.id] ?: 0L
+                val activeDownload = state.activeDownload?.takeIf { it.modelId == catalogModel.id }
+                val compat = SmartConfigTuner.evaluateCompatibility(catalogModel, report)
+                val isRecommended = catalogModel.id == recommendedId && compat == CompatibilityLevel.READY
+
+                DownloadableModelCard(
+                    model = catalogModel,
+                    compatLevel = compat,
+                    isRecommended = isRecommended,
+                    storedModel = storedMatch,
+                    isLoaded = storedMatch != null && state.loadedModelPath == storedMatch.path,
+                    isLoadingModel = state.isLoadingModel,
+                    isAnotherDownloadActive = state.activeDownload != null && activeDownload == null,
+                    activeDownload = activeDownload,
+                    partialBytes = partialBytes,
+                    onDownloadAndRun = { onStartDownload(catalogModel) },
+                    onPause = onPauseDownload,
+                    onDiscardPartial = { onDiscardPartial(catalogModel) },
+                    onLoad = { storedMatch?.let(onLoadModel) },
+                    onOpenChat = onOpenChat
                 )
             }
         }
     }
 
-    // Pre-import GGUF verification dialog
     state.pendingImport?.let { pending ->
         ImportConfirmDialog(
             pending = pending,
@@ -431,22 +390,21 @@ fun ModelsScreen(
         )
     }
 
-    // Direct path input dialog
     if (showDirectPathDialog) {
         AlertDialog(
             onDismissRequest = { showDirectPathDialog = false },
-            title = { Text("فتح نموذج من مسار مباشر") },
+            title = { Text("فتح ملف من مسار") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "أدخل المسار الكامل لملف .gguf داخل مساحة مسموح بقراءتها:",
+                        text = "أدخل مسار ملف GGUF:",
                         style = MaterialTheme.typography.bodyMedium
                     )
                     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                         OutlinedTextField(
                             value = directPathInput,
                             onValueChange = { directPathInput = it },
-                            placeholder = { Text("/sdcard/Download/ggml-model-i2_s.gguf") },
+                            placeholder = { Text("/sdcard/Download/model.gguf") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
@@ -458,37 +416,44 @@ fun ModelsScreen(
                     onClick = {
                         showDirectPathDialog = false
                         onLoadDirectPath(directPathInput)
-                    }
+                    },
+                    modifier = Modifier.sizeIn(minHeight = 48.dp)
                 ) {
-                    Text("فحص وتحميل")
+                    Text("فحص وتشغيل")
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showDirectPathDialog = false }) {
+                TextButton(
+                    onClick = { showDirectPathDialog = false },
+                    modifier = Modifier.sizeIn(minHeight = 48.dp)
+                ) {
                     Text("إلغاء")
                 }
             }
         )
     }
 
-    // Delete confirmation
     modelToDelete?.let { model ->
         AlertDialog(
             onDismissRequest = { modelToDelete = null },
             title = { Text("حذف النموذج؟") },
-            text = { Text("سيتم حذف «${model.fileName}» (${formatBytesArabic(model.sizeBytes)}) من تخزين التطبيق.") },
+            text = { Text("سيتم حذف «${model.displayName}» (${formatBytesArabic(model.sizeBytes)}).") },
             confirmButton = {
                 Button(
                     onClick = {
                         onDeleteModel(model)
                         modelToDelete = null
-                    }
+                    },
+                    modifier = Modifier.sizeIn(minHeight = 48.dp)
                 ) {
                     Text("حذف")
                 }
             },
             dismissButton = {
-                TextButton(onClick = { modelToDelete = null }) {
+                TextButton(
+                    onClick = { modelToDelete = null },
+                    modifier = Modifier.sizeIn(minHeight = 48.dp)
+                ) {
                     Text("إلغاء")
                 }
             }
@@ -496,13 +461,196 @@ fun ModelsScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DownloadableModelCard(
+    model: DownloadableModel,
+    compatLevel: CompatibilityLevel,
+    isRecommended: Boolean,
+    storedModel: StoredModel?,
+    isLoaded: Boolean,
+    isLoadingModel: Boolean,
+    isAnotherDownloadActive: Boolean,
+    activeDownload: DownloadState?,
+    partialBytes: Long,
+    onDownloadAndRun: () -> Unit,
+    onPause: () -> Unit,
+    onDiscardPartial: () -> Unit,
+    onLoad: () -> Unit,
+    onOpenChat: () -> Unit
+) {
+    val statusColors = LocalStatusColors.current
+
+    Card(
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = if (isRecommended || isLoaded) {
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
+            } else {
+                MaterialTheme.colorScheme.surfaceContainer
+            }
+        ),
+        border = BorderStroke(
+            width = if (isRecommended || isLoaded) 1.5.dp else 1.dp,
+            color = if (isRecommended || isLoaded) {
+                MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
+            } else {
+                MaterialTheme.colorScheme.outlineVariant
+            }
+        )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Column(
+                modifier = Modifier.semantics(mergeDescendants = true) {},
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = model.title,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = model.subtitle,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    StatusBadge(
+                        text = if (isRecommended) "الأنسب لجهازك" else SmartConfigTuner.compatibilityLabel(compatLevel),
+                        level = compatLevel
+                    )
+                    MetaPill(formatBytesArabic(model.sizeBytes))
+                    if (model.supportsArabicWell) {
+                        MetaPill("عربي ممتاز")
+                    }
+                }
+            }
+
+            if (activeDownload != null) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics { liveRegion = LiveRegionMode.Polite },
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (activeDownload.phase == DownloadPhase.VERIFYING) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        Text(
+                            text = "جارٍ التحقق والتشغيل التلقائي...",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    } else {
+                        LinearProgressIndicator(
+                            progress = { activeDownload.fraction },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        val speed = formatSpeedArabic(activeDownload.speedBytesPerSec)
+                        Text(
+                            text = buildString {
+                                append("${(activeDownload.fraction * 100).toInt()}% • ")
+                                append("${formatBytesArabic(activeDownload.downloadedBytes)} / ${formatBytesArabic(activeDownload.totalBytes)}")
+                                if (speed.isNotEmpty()) append(" • $speed")
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = onPause,
+                            modifier = Modifier.weight(1f).sizeIn(minHeight = 48.dp)
+                        ) {
+                            Icon(AppIcons.Pause, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("إيقاف مؤقت")
+                        }
+                        IconButton(
+                            onClick = onDiscardPartial,
+                            modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        ) {
+                            Icon(
+                                AppIcons.Close,
+                                contentDescription = "إلغاء وحذف التنزيل المؤقت",
+                                tint = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
+                }
+            } else if (storedModel != null) {
+                Button(
+                    onClick = if (isLoaded) onOpenChat else onLoad,
+                    enabled = !isLoadingModel,
+                    modifier = Modifier.fillMaxWidth().sizeIn(minHeight = 48.dp)
+                ) {
+                    Icon(
+                        imageVector = if (isLoaded) AppIcons.ChatBubbleFilled else AppIcons.PlayArrow,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(if (isLoaded) "متابعة المحادثة" else "تشغيل")
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val btnText = when {
+                        partialBytes > 0L -> "استئناف وتشغيل"
+                        else -> "تنزيل وتشغيل"
+                    }
+                    Button(
+                        onClick = onDownloadAndRun,
+                        enabled = !isAnotherDownloadActive,
+                        modifier = Modifier.weight(1f).sizeIn(minHeight = 48.dp)
+                    ) {
+                        Icon(AppIcons.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(btnText)
+                    }
+                    if (partialBytes > 0L) {
+                        IconButton(
+                            onClick = onDiscardPartial,
+                            modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        ) {
+                            Icon(
+                                AppIcons.Delete,
+                                contentDescription = "حذف الجزء المحمّل",
+                                tint = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
+                }
+                if (compatLevel == CompatibilityLevel.UNSUPPORTED) {
+                    Text(
+                        text = "يتطلب ذاكرة RAM لا تقل عن ${formatMbArabic(model.minRamMb)}.",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = statusColors.cautionFg
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun StoredModelCard(
     model: StoredModel,
     ctxSize: Int,
     isLoaded: Boolean,
     isLoading: Boolean,
-    availableRamMb: Long,
+    totalRamMb: Long,
     onLoad: () -> Unit,
     onUnload: () -> Unit,
     onDelete: () -> Unit
@@ -512,12 +660,13 @@ private fun StoredModelCard(
     val compatLevel = when {
         header == null || !header.isValid -> CompatibilityLevel.UNSUPPORTED
         header.isTlKernelRequired -> CompatibilityLevel.UNSUPPORTED
-        availableRamMb > 0L && estRamMb > (availableRamMb * 0.85f) -> CompatibilityLevel.CAUTION
+        totalRamMb > 0L && estRamMb > (totalRamMb * 0.85f) -> CompatibilityLevel.CAUTION
         else -> CompatibilityLevel.READY
     }
+    val statusColors = LocalStatusColors.current
 
     Card(
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
         border = BorderStroke(
             width = if (isLoaded) 1.5.dp else 1.dp,
@@ -528,55 +677,38 @@ private fun StoredModelCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+            Column(
+                modifier = Modifier.semantics(mergeDescendants = true) {},
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = model.displayName,
-                        style = MaterialTheme.typography.titleMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = model.fileName,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                StatusBadge(
-                    text = header?.fileTypeLabel ?: "غير معروف",
-                    level = compatLevel
-                )
-            }
-
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                MetricChip(label = "الحجم", value = formatBytesArabic(model.sizeBytes), modifier = Modifier.weight(1f))
-                MetricChip(label = "RAM تقديري", value = formatMbArabic(estRamMb), modifier = Modifier.weight(1f))
-            }
-
-            if (header?.architecture?.isNotBlank() == true) {
                 Text(
-                    text = "المعمارية: ${header.architecture} • السياق الأصلي: ${header.contextLength.takeIf { it > 0 } ?: "غير محدد"} • قالب محادثة: ${if (header.hasChatTemplate) "متوفر" else "غير متوفر"}",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    text = model.displayName,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface
                 )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    StatusBadge(
+                        text = if (isLoaded) "يعمل الآن" else when (compatLevel) {
+                            CompatibilityLevel.READY -> "جاهز"
+                            CompatibilityLevel.CAUTION -> "ذاكرة قريبة من الحد"
+                            CompatibilityLevel.UNSUPPORTED -> "غير مدعوم"
+                        },
+                        level = if (isLoaded) CompatibilityLevel.READY else compatLevel
+                    )
+                    MetaPill(formatBytesArabic(model.sizeBytes))
+                }
             }
 
             if (header?.isTlKernelRequired == true) {
                 Text(
-                    text = "تنبيه: هذا الملف يعتمد على TL1/TL2؛ استخدم نسخة I2_S للعمل على هذا التطبيق.",
+                    text = "صيغة TL1/TL2 غير مدعومة مباشرة. استخدم نسخة I2_S.",
                     style = MaterialTheme.typography.bodyMedium,
-                    color = BitNetAmber
+                    color = statusColors.cautionFg
                 )
             }
 
@@ -586,23 +718,32 @@ private fun StoredModelCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (isLoaded) {
-                    OutlinedButton(onClick = onUnload) {
-                        Text("تفريغ من الذاكرة")
+                    OutlinedButton(
+                        onClick = onUnload,
+                        modifier = Modifier.sizeIn(minHeight = 48.dp)
+                    ) {
+                        Text("إيقاف")
                     }
                 } else {
                     Button(
                         onClick = onLoad,
-                        enabled = !isLoading && (header?.isValid == true)
+                        enabled = !isLoading && (header?.isValid == true) && !header.isTlKernelRequired,
+                        modifier = Modifier.sizeIn(minHeight = 48.dp)
                     ) {
-                        Icon(Icons.Rounded.PlayArrow, contentDescription = null)
+                        Icon(AppIcons.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("تحميل النموذج")
+                        Text("تشغيل")
                     }
                 }
-                IconButton(onClick = onDelete) {
+                IconButton(
+                    onClick = onDelete,
+                    modifier = Modifier
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .semantics { contentDescription = "حذف ${model.displayName}" }
+                ) {
                     Icon(
-                        imageVector = Icons.Rounded.DeleteOutline,
-                        contentDescription = "حذف النموذج",
+                        imageVector = AppIcons.Delete,
+                        contentDescription = null,
                         tint = MaterialTheme.colorScheme.error
                     )
                 }
@@ -620,14 +761,14 @@ private fun ImportConfirmDialog(
     onDismiss: () -> Unit
 ) {
     val h = pending.header
+    val statusColors = LocalStatusColors.current
     val estRamMb = if (pending.sizeBytes > 0L) {
         (pending.sizeBytes / (1024L * 1024L)) + 450L + (ctxSize / 8L)
-    } else {
-        0L
-    }
+    } else 0L
+
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (h.isValid) "تأكيد استيراد ملف GGUF" else "ملف غير صالح") },
+        title = { Text(if (h.isValid) "إضافة نموذج" else "ملف غير صالح") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(pending.displayName, fontWeight = FontWeight.SemiBold)
@@ -640,26 +781,21 @@ private fun ImportConfirmDialog(
                 } else {
                     Text(
                         text = buildString {
-                            append("• إصدار GGUF: v${h.version}\n")
-                            if (h.architecture.isNotBlank()) append("• المعمارية: ${h.architecture}\n")
-                            append("• نوع التكميم: ${h.fileTypeLabel}\n")
-                            if (pending.sizeBytes > 0L) append("• حجم الملف: ${formatBytesArabic(pending.sizeBytes)}\n")
-                            if (h.contextLength > 0) append("• السياق المدعوم: ${h.contextLength}\n")
-                            append("• قالب المحادثة: ${if (h.hasChatTemplate) "نعم" else "لا (سيُستخدم تنسيق افتراضي)"}\n")
-                            if (estRamMb > 0L) append("• الذاكرة المقدرة: ~${formatMbArabic(estRamMb)}")
+                            if (pending.sizeBytes > 0L) append("الحجم: ${formatBytesArabic(pending.sizeBytes)}\n")
+                            if (estRamMb > 0L) append("الذاكرة المتوقعة: ~${formatMbArabic(estRamMb)}")
                         },
                         style = MaterialTheme.typography.bodyMedium
                     )
                     if (h.isTlKernelRequired) {
                         Text(
-                            text = "تحذير: هذا النموذج بصيغة TL1/TL2 التي لا تعمل مباشرة بنواة I2_S المحمولة. يُنصح باستخدام نسخة I2_S.",
-                            color = BitNetAmber,
+                            text = "هذا النموذج يتطلب نواة TL1/TL2 غير مدعومة. استخدم نسخة I2_S.",
+                            color = statusColors.cautionFg,
                             style = MaterialTheme.typography.bodyMedium
                         )
                     } else if (deviceTotalRamMb > 0L && estRamMb > deviceTotalRamMb * 0.85f) {
                         Text(
-                            text = "تحذير: حجم الذاكرة المقدر قريب من أو يتجاوز ذاكرة RAM في جهازك (${formatMbArabic(deviceTotalRamMb)}). قد يحدث إغلاق تلقائي من النظام.",
-                            color = BitNetAmber,
+                            text = "قد يكون ثقيلاً على ذاكرة جهازك (${formatMbArabic(deviceTotalRamMb)}).",
+                            color = statusColors.cautionFg,
                             style = MaterialTheme.typography.bodyMedium
                         )
                     }
@@ -667,76 +803,32 @@ private fun ImportConfirmDialog(
             }
         },
         confirmButton = {
-            if (h.isValid) {
-                Button(onClick = { onConfirm(true) }) {
-                    Text("استيراد وتحميل")
+            if (h.isValid && !h.isTlKernelRequired) {
+                Button(
+                    onClick = { onConfirm(true) },
+                    modifier = Modifier.sizeIn(minHeight = 48.dp)
+                ) {
+                    Text("إضافة وتشغيل")
                 }
             }
         },
         dismissButton = {
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (h.isValid) {
-                    TextButton(onClick = { onConfirm(false) }) {
-                        Text("استيراد فقط")
+                if (h.isValid && !h.isTlKernelRequired) {
+                    TextButton(
+                        onClick = { onConfirm(false) },
+                        modifier = Modifier.sizeIn(minHeight = 48.dp)
+                    ) {
+                        Text("إضافة فقط")
                     }
                 }
-                TextButton(onClick = onDismiss) {
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.sizeIn(minHeight = 48.dp)
+                ) {
                     Text(if (h.isValid) "إلغاء" else "إغلاق")
                 }
             }
         }
     )
-}
-
-@Composable
-fun StatusBadge(text: String, level: CompatibilityLevel) {
-    val (bg, fg, icon) = when (level) {
-        CompatibilityLevel.READY -> Triple(BitNetEmerald.copy(alpha = 0.16f), BitNetEmerald, Icons.Rounded.CheckCircle)
-        CompatibilityLevel.CAUTION -> Triple(BitNetAmber.copy(alpha = 0.16f), BitNetAmber, Icons.Rounded.WarningAmber)
-        CompatibilityLevel.UNSUPPORTED -> Triple(BitNetRed.copy(alpha = 0.16f), BitNetRed, Icons.Rounded.WarningAmber)
-    }
-    Surface(
-        shape = RoundedCornerShape(999.dp),
-        color = bg
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            Icon(icon, contentDescription = null, tint = fg, modifier = Modifier.size(14.dp))
-            Text(
-                text = text,
-                style = MaterialTheme.typography.labelMedium,
-                color = fg,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-    }
-}
-
-@Composable
-fun MetricChip(label: String, value: String, modifier: Modifier = Modifier) {
-    Surface(
-        modifier = modifier,
-        shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh
-    ) {
-        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Spacer(Modifier.height(2.dp))
-            Text(
-                text = value,
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-    }
 }
