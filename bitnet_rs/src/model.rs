@@ -34,7 +34,15 @@ impl BitNetConfig {
         // Enforce BitNet b1.58 models ONLY as explicitly requested.
         if !is_bitnet_architecture(&arch) {
             return Err(BitNetError::UnsupportedModel(format!(
-                "architecture '{arch}' is rejected — this engine runs BitNet b1.58 models only"
+                "architecture '{arch}' is rejected — only BitNet b1.58 1.58-bit GGUF (I2_S) is supported"
+            )));
+        }
+
+        if let Some(ftype) = gguf.meta_usize("general.file_type")
+            && ftype != crate::gguf::LLAMA_FTYPE_MOSTLY_I2_S
+        {
+            return Err(BitNetError::UnsupportedModel(format!(
+                "GGUF file_type {ftype} is rejected — only BitNet 1.58-bit I2_S (file_type=41) is supported"
             )));
         }
 
@@ -363,7 +371,7 @@ impl BitNetModel {
         &self,
         out: &mut [f32],
         tensor: &TensorRef,
-        x_f32: &[f32],
+        _x_f32: &[f32],
         act_q: &[i8],
         act_scale: f32,
         act_sum: i32,
@@ -372,27 +380,13 @@ impl BitNetModel {
         match tensor.dtype {
             GgmlType::I2S => {
                 kernels::matvec_i2_s(out, bytes, tensor.in_dim, tensor.out_dim, act_q, act_scale, act_sum);
+                Ok(())
             }
-            GgmlType::F32 => {
-                kernels::scalar::matvec_f32(out, bytes, tensor.in_dim, tensor.out_dim, x_f32);
-            }
-            GgmlType::F16 => {
-                kernels::scalar::matvec_f16(out, bytes, tensor.in_dim, tensor.out_dim, x_f32);
-            }
-            GgmlType::BF16 => {
-                kernels::scalar::matvec_bf16(out, bytes, tensor.in_dim, tensor.out_dim, x_f32);
-            }
-            GgmlType::Q8_0 => {
-                kernels::scalar::matvec_q8_0(out, bytes, tensor.in_dim, tensor.out_dim, x_f32);
-            }
-            other => {
-                return Err(BitNetError::UnsupportedTensorType {
-                    name: tensor.name.clone(),
-                    dtype: other.as_u32(),
-                });
-            }
+            other => Err(BitNetError::UnsupportedTensorType {
+                name: tensor.name.clone(),
+                dtype: other.as_u32(),
+            }),
         }
-        Ok(())
     }
 }
 

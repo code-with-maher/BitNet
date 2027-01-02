@@ -1,4 +1,3 @@
-use super::{bf16_to_f32, f16_to_f32, read_f32_le, read_u16_le};
 
 #[inline]
 pub fn rmsnorm(out: &mut [f32], x: &[f32], weight: &[f32], eps: f32) {
@@ -114,57 +113,4 @@ pub fn vec_dot_f32(a: &[f32], b: &[f32]) -> f32 {
         sum += x * y;
     }
     sum
-}
-
-pub fn matvec_f32(out: &mut [f32], weights: &[u8], in_dim: usize, out_dim: usize, x: &[f32]) {
-    for (row, dst) in out.iter_mut().take(out_dim).enumerate() {
-        let base = row * in_dim;
-        let mut sum = 0.0f32;
-        for col in 0..in_dim {
-            sum += read_f32_le(weights, base + col) * x[col];
-        }
-        *dst = sum;
-    }
-}
-
-pub fn matvec_f16(out: &mut [f32], weights: &[u8], in_dim: usize, out_dim: usize, x: &[f32]) {
-    for (row, dst) in out.iter_mut().take(out_dim).enumerate() {
-        let base = row * in_dim;
-        let mut sum = 0.0f32;
-        for col in 0..in_dim {
-            sum += f16_to_f32(read_u16_le(weights, base + col)) * x[col];
-        }
-        *dst = sum;
-    }
-}
-
-pub fn matvec_bf16(out: &mut [f32], weights: &[u8], in_dim: usize, out_dim: usize, x: &[f32]) {
-    for (row, dst) in out.iter_mut().take(out_dim).enumerate() {
-        let base = row * in_dim;
-        let mut sum = 0.0f32;
-        for col in 0..in_dim {
-            sum += bf16_to_f32(read_u16_le(weights, base + col)) * x[col];
-        }
-        *dst = sum;
-    }
-}
-
-pub fn matvec_q8_0(out: &mut [f32], weights: &[u8], in_dim: usize, out_dim: usize, x: &[f32]) {
-    let blocks_per_row = in_dim / 32;
-    let row_bytes = blocks_per_row * 34;
-    for (row, dst) in out.iter_mut().take(out_dim).enumerate() {
-        let rbytes = &weights[row * row_bytes..(row + 1) * row_bytes];
-        let mut sum = 0.0f32;
-        for b in 0..blocks_per_row {
-            let blk = &rbytes[b * 34..(b + 1) * 34];
-            let scale = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-            let xb = &x[b * 32..(b + 1) * 32];
-            let mut bsum = 0.0f32;
-            for i in 0..32 {
-                bsum += (blk[2 + i] as i8 as f32) * xb[i];
-            }
-            sum += bsum * scale;
-        }
-        *dst = sum;
-    }
 }

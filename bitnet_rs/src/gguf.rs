@@ -8,17 +8,14 @@ use crate::mmap::Mmap;
 pub const GGUF_MAGIC: u32 = 0x4655_4747; // "GGUF" little-endian
 pub const GGUF_DEFAULT_ALIGNMENT: usize = 32;
 
+pub const LLAMA_FTYPE_MOSTLY_I2_S: usize = 41;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum GgmlType {
     F32 = 0,
     F16 = 1,
-    Q4_0 = 2,
-    Q4_1 = 3,
-    Q8_0 = 8,
     BF16 = 30,
-    TQ1_0 = 34,
-    TQ2_0 = 35,
     I2S = 36,
     I8S = 37,
     TL1 = 38,
@@ -31,12 +28,7 @@ impl From<u32> for GgmlType {
         match v {
             0 => Self::F32,
             1 => Self::F16,
-            2 => Self::Q4_0,
-            3 => Self::Q4_1,
-            8 => Self::Q8_0,
             30 => Self::BF16,
-            34 => Self::TQ1_0,
-            35 => Self::TQ2_0,
             36 => Self::I2S,
             37 => Self::I8S,
             38 => Self::TL1,
@@ -51,12 +43,7 @@ impl GgmlType {
         match self {
             Self::F32 => 0,
             Self::F16 => 1,
-            Self::Q4_0 => 2,
-            Self::Q4_1 => 3,
-            Self::Q8_0 => 8,
             Self::BF16 => 30,
-            Self::TQ1_0 => 34,
-            Self::TQ2_0 => 35,
             Self::I2S => 36,
             Self::I8S => 37,
             Self::TL1 => 38,
@@ -70,27 +57,9 @@ impl GgmlType {
         match self {
             Self::F32 => n_elements.checked_mul(4),
             Self::F16 | Self::BF16 => n_elements.checked_mul(2),
-            Self::Q8_0 => {
-                // block_q8_0: 32 elements -> 2 bytes f16 scale + 32 bytes i8 = 34 bytes
-                let blocks = n_elements.div_ceil(32);
-                blocks.checked_mul(34)
-            }
-            Self::Q4_0 => {
-                // block_q4_0: 32 elements -> 2 bytes f16 scale + 16 bytes packed = 18 bytes
-                let blocks = n_elements.div_ceil(32);
-                blocks.checked_mul(18)
-            }
             Self::I2S => {
                 // BitNet I2_S: 2 bits/weight packed (n/4 bytes) + 32-byte aligned trailing f32 scale
                 Some(n_elements / 4 + 32)
-            }
-            Self::TQ1_0 => {
-                let blocks = n_elements.div_ceil(256);
-                blocks.checked_mul(54)
-            }
-            Self::TQ2_0 => {
-                let blocks = n_elements.div_ceil(256);
-                blocks.checked_mul(66)
             }
             _ => None,
         }
